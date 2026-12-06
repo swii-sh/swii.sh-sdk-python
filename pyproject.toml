@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swiish-sdk"
+version = "1.0.0"
+description = "Python Client SDK for swiish zero-trust portals and overlay networks (including ASGI support)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+keywords = ["swiish", "ztna", "zero-trust", "quic", "tunnel", "ingress", "asgi", "oidc"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: System :: Networking",
+]
+dependencies = [
+    "aioquic>=1.2.0",
+    "msgpack>=1.0.0",
+    "protobuf>=4.0.0",
+    "cryptography>=41.0.0"
+]
+
+[project.urls]
+Homepage = "https://swii.sh"
+Repository = "https://github.com/swii-sh/swii.sh-sdk-python"
+Issues = "https://github.com/swii-sh/swii.sh-sdk-python/issues"
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0"
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["swiish_sdk*"]
