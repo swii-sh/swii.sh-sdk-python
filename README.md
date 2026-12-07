@@ -31,7 +31,7 @@ async def app(scope, receive, send):
 async def main():
     server = await serve_asgi(
         app,
-        gateway_addr="swii.sh:5858",
+        gateway_addr="edge.swii.sh:5858",
         network_id="my-network",
         auth_token=os.environ.get("SWIISH_AUTH_TOKEN"),  # shared or swt1. token
         name="my-app",                                   # → https://my-app.swii.sh
