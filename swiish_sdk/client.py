@@ -64,6 +64,16 @@ def get_stream_identity(stream: Any) -> Optional[RequestIdentity]:
     )
 
 
+def _resolve_domain_sni(name: str, domain: str) -> str:
+    dom = (domain or "").strip().lower().lstrip(".")
+    pname = (name or "").strip()
+    if not dom or not pname:
+        return ""
+    if pname.lower().endswith(f".{dom}"):
+        return pname
+    return f"{pname}.{dom}"
+
+
 class SwiishServer:
     def __init__(
         self,
@@ -79,17 +89,24 @@ class SwiishServer:
         tls_sni: Optional[str] = None,
         oidc: Optional[dict] = None,
         insecure_skip_verify: Optional[bool] = None,
+        org: Optional[str] = None,
+        domain: Optional[str] = None,
     ):
         self.client_connected_cb = client_connected_cb
         self.gateway_addr = gateway_addr or os.getenv("SWIISH_GATEWAY", "")
-        self.network_id = network_id or os.getenv("SWIISH_NETWORK_ID", "")
+        self.org = (org if org is not None else os.getenv("SWIISH_ORG", "")).strip()
+        self.domain = (domain if domain is not None else os.getenv("SWIISH_DOMAIN", "")).strip()
+        self.network_id = (network_id or os.getenv("SWIISH_NETWORK_ID", "") or self.org).strip()
         self.auth_token = auth_token if auth_token is not None else os.getenv("SWIISH_AUTH_TOKEN", "")
         self.scheme = scheme or os.getenv("SWIISH_SCHEME", "") or "http"
         self.name = name if name is not None else os.getenv("SWIISH_PORTAL_NAME", "")
         self.ca_file = ca_file if ca_file is not None else (os.getenv("SWIISH_AUTH_CA") or None)
         self.server_name = server_name if server_name is not None else (os.getenv("SWIISH_SERVER_NAME") or None)
         self.tls_enabled = _env_bool(os.getenv("SWIISH_PORTAL_TLS_ENABLED")) if tls_enabled is None else bool(tls_enabled)
-        self.tls_sni = tls_sni if tls_sni is not None else os.getenv("SWIISH_PORTAL_SNI", "")
+        resolved_sni = tls_sni if tls_sni is not None else os.getenv("SWIISH_PORTAL_SNI", "")
+        if not resolved_sni.strip():
+            resolved_sni = _resolve_domain_sni(self.name, self.domain)
+        self.tls_sni = resolved_sni
         self.oidc = oidc
         self.insecure_skip_verify = (
             _env_bool(os.getenv("SWIISH_INSECURE_SKIP_VERIFY"))
@@ -117,6 +134,8 @@ class SwiishServer:
         tls_sni: Optional[str] = None,
         oidc: Optional[dict] = None,
         insecure_skip_verify: Optional[bool] = None,
+        org: Optional[str] = None,
+        domain: Optional[str] = None,
     ) -> "SwiishServer":
         server = cls(
             client_connected_cb=client_connected_cb,
@@ -131,6 +150,8 @@ class SwiishServer:
             tls_sni=tls_sni,
             oidc=oidc,
             insecure_skip_verify=insecure_skip_verify,
+            org=org,
+            domain=domain,
         )
         await server.start()
         return server
@@ -155,7 +176,7 @@ class SwiishServer:
         if not self.gateway_addr:
             raise ValueError("gateway_addr (or SWIISH_GATEWAY) is required")
         if not self.network_id:
-            raise ValueError("network_id (or SWIISH_NETWORK_ID) is required")
+            raise ValueError("network_id / org (or SWIISH_NETWORK_ID / SWIISH_ORG) is required")
         self._task = asyncio.create_task(self._run_loop())
 
     async def close(self) -> None:
