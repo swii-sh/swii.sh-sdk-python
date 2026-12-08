@@ -22,6 +22,8 @@ async def start_server(
     tls_sni: Optional[str] = None,
     oidc: Optional[dict] = None,
     insecure_skip_verify: Optional[bool] = None,
+    org: Optional[str] = None,
+    domain: Optional[str] = None,
 ) -> SwiishServer:
     return await SwiishServer.start_server(
         client_connected_cb=client_connected_cb,
@@ -36,6 +38,8 @@ async def start_server(
         tls_sni=tls_sni,
         oidc=oidc,
         insecure_skip_verify=insecure_skip_verify,
+        org=org,
+        domain=domain,
     )
 
 

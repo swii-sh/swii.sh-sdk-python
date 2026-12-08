@@ -465,5 +465,41 @@ async def test_start_requires_gateway_and_network(monkeypatch):
 
     monkeypatch.delenv("SWIISH_GATEWAY", raising=False)
     monkeypatch.delenv("SWIISH_NETWORK_ID", raising=False)
+    monkeypatch.delenv("SWIISH_ORG", raising=False)
     with pytest.raises(ValueError):
         await SwiishServer.start_server(lambda r, w: None)
+
+
+def test_multitenant_org_and_domain_defaults(monkeypatch):
+    from swiish_sdk import SwiishServer
+
+    monkeypatch.delenv("SWIISH_NETWORK_ID", raising=False)
+    monkeypatch.delenv("SWIISH_PORTAL_SNI", raising=False)
+    monkeypatch.setenv("SWIISH_ORG", "acme")
+    monkeypatch.setenv("SWIISH_DOMAIN", "acme.com")
+    monkeypatch.setenv("SWIISH_PORTAL_NAME", "api")
+
+    srv = SwiishServer(lambda r, w: None)
+    assert srv.org == "acme"
+    assert srv.network_id == "acme"
+    assert srv.domain == "acme.com"
+    assert srv.tls_sni == "api.acme.com"
+
+    explicit_sni = SwiishServer(
+        lambda r, w: None,
+        org="beta",
+        domain="beta.io",
+        name="api",
+        tls_sni="custom.beta.io",
+    )
+    assert explicit_sni.network_id == "beta"
+    assert explicit_sni.tls_sni == "custom.beta.io"
+
+    already_qualified = SwiishServer(
+        lambda r, w: None,
+        org="acme",
+        domain=".ACME.com",
+        name="api.acme.com",
+    )
+    assert already_qualified.tls_sni == "api.acme.com"
+
