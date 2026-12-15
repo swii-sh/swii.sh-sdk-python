@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
 from swiish_sdk.framing import Frame, write_frame
 from swiish_sdk.pb import connect_pb2, edge_pb2
+from swiish_sdk.token import TokenProvider, TokenResolver, resolve_token_url
 
 logger = logging.getLogger("swiish_sdk")
 
@@ -91,6 +92,12 @@ class SwiishServer:
         insecure_skip_verify: Optional[bool] = None,
         org: Optional[str] = None,
         domain: Optional[str] = None,
+        app_key: Optional[str] = None,
+        oidc_token: Optional[str] = None,
+        oidc_token_file: Optional[str] = None,
+        token_url: Optional[str] = None,
+        token_provider: Optional[TokenProvider] = None,
+        oidc_token_provider: Optional[TokenProvider] = None,
     ):
         self.client_connected_cb = client_connected_cb
         self.gateway_addr = gateway_addr or os.getenv("SWIISH_GATEWAY", "")
@@ -98,6 +105,12 @@ class SwiishServer:
         self.domain = (domain if domain is not None else os.getenv("SWIISH_DOMAIN", "")).strip()
         self.network_id = (network_id or os.getenv("SWIISH_NETWORK_ID", "") or self.org).strip()
         self.auth_token = auth_token if auth_token is not None else os.getenv("SWIISH_AUTH_TOKEN", "")
+        self.app_key = app_key if app_key is not None else os.getenv("SWIISH_APP_KEY", "")
+        self.oidc_token = oidc_token if oidc_token is not None else os.getenv("SWIISH_OIDC_TOKEN", "")
+        self.oidc_token_file = (
+            oidc_token_file if oidc_token_file is not None else os.getenv("SWIISH_OIDC_TOKEN_FILE", "")
+        )
+        self.token_url = token_url if token_url is not None else (os.getenv("SWIISH_TOKEN_URL") or None)
         self.scheme = scheme or os.getenv("SWIISH_SCHEME", "") or "http"
         self.name = name if name is not None else os.getenv("SWIISH_PORTAL_NAME", "")
         self.ca_file = ca_file if ca_file is not None else (os.getenv("SWIISH_AUTH_CA") or None)
@@ -112,6 +125,20 @@ class SwiishServer:
             _env_bool(os.getenv("SWIISH_INSECURE_SKIP_VERIFY"))
             if insecure_skip_verify is None
             else bool(insecure_skip_verify)
+        )
+        self._token_resolver = TokenResolver(
+            gateway_addr=self.gateway_addr,
+            org=self.org,
+            network_id=self.network_id,
+            auth_token=self.auth_token,
+            app_key=self.app_key,
+            oidc_token=self.oidc_token,
+            oidc_token_file=self.oidc_token_file,
+            token_url=self.token_url,
+            token_provider=token_provider,
+            oidc_token_provider=oidc_token_provider,
+            ca_file=self.ca_file,
+            insecure_skip_verify=self.insecure_skip_verify,
         )
 
         self._task: Optional[asyncio.Task] = None
@@ -136,6 +163,12 @@ class SwiishServer:
         insecure_skip_verify: Optional[bool] = None,
         org: Optional[str] = None,
         domain: Optional[str] = None,
+        app_key: Optional[str] = None,
+        oidc_token: Optional[str] = None,
+        oidc_token_file: Optional[str] = None,
+        token_url: Optional[str] = None,
+        token_provider: Optional[TokenProvider] = None,
+        oidc_token_provider: Optional[TokenProvider] = None,
     ) -> "SwiishServer":
         server = cls(
             client_connected_cb=client_connected_cb,
@@ -152,6 +185,12 @@ class SwiishServer:
             insecure_skip_verify=insecure_skip_verify,
             org=org,
             domain=domain,
+            app_key=app_key,
+            oidc_token=oidc_token,
+            oidc_token_file=oidc_token_file,
+            token_url=token_url,
+            token_provider=token_provider,
+            oidc_token_provider=oidc_token_provider,
         )
         await server.start()
         return server
@@ -221,11 +260,13 @@ class SwiishServer:
 
         configuration = self._build_quic_configuration(host)
 
-        # Wrapper for stream handler since aioquic calls it synchronously
-        def stream_handler(reader, writer) -> None:
-            asyncio.create_task(async_stream_handler(reader, writer))
+        def make_stream_handler(active_token: str) -> Callable:
+            def stream_handler(reader, writer) -> None:
+                asyncio.create_task(async_stream_handler(reader, writer, active_token))
 
-        async def async_stream_handler(reader, writer) -> None:
+            return stream_handler
+
+        async def async_stream_handler(reader, writer, active_token: str) -> None:
             try:
                 # Read 4-byte length
                 len_buf = await reader.readexactly(4)
@@ -255,8 +296,8 @@ class SwiishServer:
                     verified = False
                     if has_cert:
                         verified = bool(ca_certs) and verify_proof_asymmetric(proof, ca_certs)
-                    elif self.auth_token:
-                        verified = verify_proof_hmac(proof, self.auth_token.encode("utf-8"))
+                    elif active_token:
+                        verified = verify_proof_hmac(proof, active_token.encode("utf-8"))
                     else:
                         verified = False
 
@@ -268,7 +309,7 @@ class SwiishServer:
                     portal_id = proof.target_portal
                     verified_proof = proof
                 else:
-                    if ca_certs or self.auth_token:
+                    if ca_certs or active_token:
                         logger.error("rejected unauthenticated legacy stream")
                         writer.close()
                         return
@@ -288,19 +329,20 @@ class SwiishServer:
 
         while not self._closed.is_set():
             try:
+                session_token = await self._token_resolver.resolve_token()
                 logger.info(f"connecting to swiish gateway at {host}:{port}")
                 async with connect(
                     host,
                     port,
                     configuration=configuration,
-                    stream_handler=stream_handler,
+                    stream_handler=make_stream_handler(session_token),
                 ) as client:
                     async with asyncio.timeout(5.0):
                         ctrl_reader, ctrl_writer = await client.create_stream()
 
                         hello = edge_pb2.Hello(
                             network_id=self.network_id,
-                            token=edge_pb2.Token(value=self.auth_token),
+                            token=edge_pb2.Token(value=session_token),
                         )
                         msg = edge_pb2.Message(hello=hello)
                         frame = Frame(data=msg.SerializeToString())
@@ -341,6 +383,7 @@ class SwiishServer:
                 break
             except Exception as e:
                 self._last_error = e
+                self._token_resolver.invalidate()
                 logger.error(f"connection error: {e}, retrying in 2 seconds...")
                 await asyncio.sleep(2)
 

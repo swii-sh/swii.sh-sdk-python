@@ -7,6 +7,7 @@ from swiish_sdk.client import (
     get_stream_identity,
     get_stream_proof,
 )
+from swiish_sdk.token import TokenProvider, TokenResolver, resolve_token_url
 
 
 async def start_server(
@@ -24,6 +25,12 @@ async def start_server(
     insecure_skip_verify: Optional[bool] = None,
     org: Optional[str] = None,
     domain: Optional[str] = None,
+    app_key: Optional[str] = None,
+    oidc_token: Optional[str] = None,
+    oidc_token_file: Optional[str] = None,
+    token_url: Optional[str] = None,
+    token_provider: Optional[TokenProvider] = None,
+    oidc_token_provider: Optional[TokenProvider] = None,
 ) -> SwiishServer:
     return await SwiishServer.start_server(
         client_connected_cb=client_connected_cb,
@@ -40,6 +47,12 @@ async def start_server(
         insecure_skip_verify=insecure_skip_verify,
         org=org,
         domain=domain,
+        app_key=app_key,
+        oidc_token=oidc_token,
+        oidc_token_file=oidc_token_file,
+        token_url=token_url,
+        token_provider=token_provider,
+        oidc_token_provider=oidc_token_provider,
     )
 
 
@@ -51,10 +64,13 @@ async def serve_asgi(app: Callable, **kwargs: Any) -> SwiishServer:
 __all__ = [
     "RequestIdentity",
     "SwiishServer",
+    "TokenProvider",
+    "TokenResolver",
     "get_asgi_identity",
     "get_stream_identity",
     "get_stream_proof",
     "make_asgi_handler",
+    "resolve_token_url",
     "serve_asgi",
     "start_server",
 ]
