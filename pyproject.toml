@@ -9,7 +9,7 @@ description = "Python Client SDK for swiish zero-trust portals and overlay netwo
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
-keywords = ["swiish", "ztna", "zero-trust", "quic", "tunnel", "ingress", "asgi", "oidc"]
+keywords = ["swiish", "swii.sh", "ztna", "zero-trust", "quic", "tunnel", "ingress", "asgi", "fastapi", "starlette", "oidc", "acme", "tls"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -32,6 +32,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://swii.sh"
+Documentation = "https://swii.sh/sdk/python/"
 Repository = "https://github.com/swii-sh/swii.sh-sdk-python"
 Issues = "https://github.com/swii-sh/swii.sh-sdk-python/issues"
 

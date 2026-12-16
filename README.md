@@ -1,6 +1,10 @@
 # swiish Python SDK
 
-The Python SDK for `swiish`. Your asyncio app dials **out** to a swiish gateway over QUIC and receives public traffic as ordinary `(reader, writer)` streams, with no open inbound ports, no public IP and no proxy sidecar.
+[![PyPI](https://img.shields.io/pypi/v/swiish-sdk?style=flat-square&labelColor=0b0e14)](https://pypi.org/project/swiish-sdk/)
+[![Website](https://img.shields.io/badge/website-swii.sh-38bdf8?style=flat-square&labelColor=0b0e14)](https://swii.sh/sdk/python/)
+[![Docs](https://img.shields.io/badge/docs-swii.sh%2Fdocs-34d399?style=flat-square&labelColor=0b0e14)](https://swii.sh/docs/)
+
+The Python ASGI & asyncio SDK for [swii.sh](https://swii.sh) (`swiish`). Your asyncio or FastAPI app dials **out** to a swiish gateway over QUIC and receives public traffic as ordinary `(reader, writer)` streams, with no open inbound ports, no public IP and no proxy sidecar. See the [Python SDK guide](https://swii.sh/sdk/python/), [full documentation](https://swii.sh/docs/), and [tunnel comparisons](https://swii.sh/compare/).
 
 ## Installation
 
