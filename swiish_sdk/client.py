@@ -412,6 +412,51 @@ def get_signable_bytes(proof: connect_pb2.StreamAuthorizationProof, node_id: str
     return h.digest()
 
 
+PROOF_VERSION_V2 = 2
+_PROOF_V2_DOMAIN = b"swiish-proof-v2\x00"
+
+
+def _write_len_prefixed(h: "hashlib._Hash", data: bytes) -> None:
+    h.update(struct.pack(">I", len(data)))
+    h.update(data)
+
+
+def get_signable_bytes_v2(proof: connect_pb2.StreamAuthorizationProof, node_id: str) -> bytes:
+    h = hashlib.sha256()
+    h.update(_PROOF_V2_DOMAIN)
+    _write_len_prefixed(h, proof.session_id.encode("utf-8"))
+    h.update(struct.pack(">Q", proof.expires_at))
+    _write_len_prefixed(h, proof.target_portal.encode("utf-8"))
+
+    if proof.HasField("client"):
+        h.update(b"\x01")
+        _write_len_prefixed(h, proof.client.user_id.encode("utf-8"))
+        _write_len_prefixed(h, proof.client.realm.encode("utf-8"))
+        h.update(struct.pack(">I", len(proof.client.claims)))
+        for k in sorted(proof.client.claims.keys(), key=lambda s: s.encode("utf-8")):
+            _write_len_prefixed(h, k.encode("utf-8"))
+            _write_len_prefixed(h, proof.client.claims[k].encode("utf-8"))
+    else:
+        h.update(b"\x00")
+
+    _write_len_prefixed(h, node_id.encode("utf-8"))
+    h.update(struct.pack(">I", len(proof.hops)))
+    for hop in proof.hops:
+        _write_len_prefixed(h, hop.node_id.encode("utf-8"))
+        _write_len_prefixed(h, hop.signature)
+
+    return h.digest()
+
+
+def _signable_bytes_for_version(proof: connect_pb2.StreamAuthorizationProof, node_id: str) -> Optional[bytes]:
+    ver = getattr(proof, "version", 0)
+    if ver in (0, 1):
+        return get_signable_bytes(proof, node_id)
+    if ver == PROOF_VERSION_V2:
+        return get_signable_bytes_v2(proof, node_id)
+    return None
+
+
 def verify_proof_hmac(proof: connect_pb2.StreamAuthorizationProof, token: bytes) -> bool:
     if len(proof.hops) == 0:
         return False
@@ -422,7 +467,9 @@ def verify_proof_hmac(proof: connect_pb2.StreamAuthorizationProof, token: bytes)
         sub_proof.CopyFrom(proof)
         del sub_proof.hops[i:]
 
-        signable = get_signable_bytes(sub_proof, hop.node_id)
+        signable = _signable_bytes_for_version(sub_proof, hop.node_id)
+        if signable is None:
+            return False
         expected = hmac.new(token, signable, hashlib.sha256).digest()
 
         if not hmac.compare_digest(hop.signature, expected):
@@ -481,7 +528,9 @@ def verify_proof_asymmetric(proof: connect_pb2.StreamAuthorizationProof, ca_cert
             sub_proof.CopyFrom(proof)
             del sub_proof.hops[i:]
 
-            signable = get_signable_bytes(sub_proof, hop.node_id)
+            signable = _signable_bytes_for_version(sub_proof, hop.node_id)
+            if signable is None:
+                return False
             pub_key = cert.public_key()
             if isinstance(pub_key, rsa.RSAPublicKey):
                 # hashes.SHA256() hashes signable once, matching Go's SignProofAsymmetric.
