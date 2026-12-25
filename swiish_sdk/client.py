@@ -216,6 +216,10 @@ class SwiishServer:
             raise ValueError("gateway_addr (or SWIISH_GATEWAY) is required")
         if not self.network_id:
             raise ValueError("network_id / org (or SWIISH_NETWORK_ID / SWIISH_ORG) is required")
+        if not (self.auth_token or self._token_resolver.has_dynamic_credentials() or self.ca_file):
+            raise ValueError(
+                "at least one credential (auth_token, app_key, oidc_token, oidc_token_file, token_provider, or ca_file) is required"
+            )
         self._task = asyncio.create_task(self._run_loop())
 
     async def close(self) -> None:
@@ -268,32 +272,28 @@ class SwiishServer:
 
         async def async_stream_handler(reader, writer, active_token: str) -> None:
             try:
-                # Read 4-byte length
-                len_buf = await reader.readexactly(4)
-                length = int.from_bytes(len_buf, byteorder="big")
-                if length == 0 or length > 4096:
-                    writer.close()
-                    return
+                async with asyncio.timeout(10.0):
+                    len_buf = await reader.readexactly(4)
+                    length = int.from_bytes(len_buf, byteorder="big")
+                    if length == 0 or length > 65536:
+                        writer.close()
+                        return
 
-                # Read payload
-                payload = await reader.readexactly(length)
+                    payload = await reader.readexactly(length)
+
                 portal_id = ""
                 verified_proof: Optional[connect_pb2.StreamAuthorizationProof] = None
 
-                # If first byte is 0x00, parse StreamAuthorizationProof
                 if len(payload) > 0 and payload[0] == 0x00:
                     proof = connect_pb2.StreamAuthorizationProof()
                     proof.ParseFromString(payload[1:])
 
-                    # Verify expiration
                     if proof.expires_at <= 0 or time.time() > proof.expires_at:
                         logger.error("proof expired or missing expiration")
                         writer.close()
                         return
 
-                    # Verify signature chain (fail closed when CA or token is missing)
                     has_cert = any(len(h.cert) > 0 for h in proof.hops)
-                    verified = False
                     if has_cert:
                         verified = bool(ca_certs) and verify_proof_asymmetric(proof, ca_certs)
                     elif active_token:
@@ -306,14 +306,23 @@ class SwiishServer:
                         writer.close()
                         return
 
+                    expected_portal = f"{self.scheme}://{self.name}" if self.scheme and self.name else ""
+                    expected_sni = f"{self.scheme}://{self.tls_sni}" if self.scheme and self.tls_sni else ""
+                    portal_ok = verify_target_portal(proof, expected_portal) or (
+                        bool(expected_sni) and verify_target_portal(proof, expected_sni)
+                    )
+                    if not portal_ok:
+                        logger.error("proof target_portal mismatch: %s", proof.target_portal)
+                        writer.close()
+                        return
+
                     portal_id = proof.target_portal
                     verified_proof = proof
                 else:
-                    if ca_certs or active_token:
-                        logger.error("rejected unauthenticated legacy stream")
-                        writer.close()
-                        return
-                    portal_id = payload.decode("utf-8")
+                    # Fail closed: reject unauthenticated legacy streams.
+                    logger.error("rejected unauthenticated legacy stream")
+                    writer.close()
+                    return
 
                 setattr(writer, "swiish_proof", verified_proof)
                 setattr(reader, "swiish_proof", verified_proof)
@@ -390,6 +399,13 @@ class SwiishServer:
 
 # Signature chain verification helpers
 
+def verify_target_portal(proof: connect_pb2.StreamAuthorizationProof, expected_portal: str) -> bool:
+    if not proof.target_portal:
+        return False
+    if expected_portal and proof.target_portal != expected_portal:
+        return False
+    return True
+
 
 def get_signable_bytes(proof: connect_pb2.StreamAuthorizationProof, node_id: str) -> bytes:
     h = hashlib.sha256()
@@ -458,7 +474,9 @@ def _signable_bytes_for_version(proof: connect_pb2.StreamAuthorizationProof, nod
 
 
 def verify_proof_hmac(proof: connect_pb2.StreamAuthorizationProof, token: bytes) -> bool:
-    if len(proof.hops) == 0:
+    if proof.expires_at <= 0 or time.time() > proof.expires_at:
+        return False
+    if len(proof.hops) == 0 or not token:
         return False
     for i, hop in enumerate(proof.hops):
         if hop.key_type != "hmac-sha256":
@@ -483,6 +501,22 @@ def _cert_valid_at(cert: x509.Certificate, now_utc: datetime.datetime) -> bool:
     return nb <= now_utc <= na
 
 
+def _cert_is_ca(cert: x509.Certificate) -> bool:
+    try:
+        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        return bool(bc.ca)
+    except x509.ExtensionNotFound:
+        return False
+
+
+def _cert_allows_digital_signature(cert: x509.Certificate) -> bool:
+    try:
+        ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+        return bool(ku.digital_signature)
+    except x509.ExtensionNotFound:
+        return True
+
+
 def _verify_cert_by_ca(cert: x509.Certificate, ca: x509.Certificate) -> bool:
     if cert.issuer != ca.subject:
         return False
@@ -503,16 +537,22 @@ def _verify_cert_by_ca(cert: x509.Certificate, ca: x509.Certificate) -> bool:
 
 
 def verify_proof_asymmetric(proof: connect_pb2.StreamAuthorizationProof, ca_certs: List[x509.Certificate]) -> bool:
+    if proof.expires_at <= 0 or time.time() > proof.expires_at:
+        return False
     if len(proof.hops) == 0 or not ca_certs:
         return False
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
 
     for i, hop in enumerate(proof.hops):
+        if hop.key_type not in ("asymmetric", "ed25519"):
+            return False
         if not hop.cert:
             return False
         try:
             cert = x509.load_der_x509_certificate(hop.cert)
+            if _cert_is_ca(cert) or not _cert_allows_digital_signature(cert):
+                return False
             if not _cert_valid_at(cert, now_utc):
                 return False
 
@@ -524,6 +564,11 @@ def verify_proof_asymmetric(proof: connect_pb2.StreamAuthorizationProof, ca_cert
             if not verified_ca:
                 return False
 
+            pub_key = cert.public_key()
+            is_ed = isinstance(pub_key, ed25519.Ed25519PublicKey)
+            if (is_ed and hop.key_type != "ed25519") or (not is_ed and hop.key_type != "asymmetric"):
+                return False
+
             sub_proof = connect_pb2.StreamAuthorizationProof()
             sub_proof.CopyFrom(proof)
             del sub_proof.hops[i:]
@@ -531,9 +576,7 @@ def verify_proof_asymmetric(proof: connect_pb2.StreamAuthorizationProof, ca_cert
             signable = _signable_bytes_for_version(sub_proof, hop.node_id)
             if signable is None:
                 return False
-            pub_key = cert.public_key()
             if isinstance(pub_key, rsa.RSAPublicKey):
-                # hashes.SHA256() hashes signable once, matching Go's SignProofAsymmetric.
                 pub_key.verify(
                     hop.signature,
                     signable,
@@ -546,8 +589,7 @@ def verify_proof_asymmetric(proof: connect_pb2.StreamAuthorizationProof, ca_cert
                     signable,
                     ec.ECDSA(hashes.SHA256()),
                 )
-            elif isinstance(pub_key, ed25519.Ed25519PublicKey):
-                # Go's SignProofAsymmetric signs sha256(signable) directly for Ed25519.
+            elif is_ed:
                 digest = hashlib.sha256(signable).digest()
                 pub_key.verify(hop.signature, digest)
             else:

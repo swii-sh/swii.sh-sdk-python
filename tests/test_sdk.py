@@ -352,7 +352,13 @@ async def test_python_sdk_serve_asgi_e2e(gateway_server):
 def test_verify_proof_asymmetric_rsa_ecdsa_ed25519():
     import hashlib
     from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding
-    from swiish_sdk.client import get_signable_bytes, verify_proof_asymmetric
+    from swiish_sdk.client import (
+        PROOF_VERSION_V2,
+        get_signable_bytes_v2,
+        verify_proof_asymmetric,
+        verify_proof_hmac,
+        verify_target_portal,
+    )
     from swiish_sdk.pb import connect_pb2
 
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -382,6 +388,21 @@ def test_verify_proof_asymmetric_rsa_ecdsa_ed25519():
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(hours=1))
             .not_valid_after(now + datetime.timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
             .sign(ca_key, sig_hash)
         )
         leaf_cert = (
@@ -392,6 +413,21 @@ def test_verify_proof_asymmetric_rsa_ecdsa_ed25519():
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(hours=1))
             .not_valid_after(now + datetime.timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
             .sign(ca_key, sig_hash)
         )
 
@@ -399,9 +435,10 @@ def test_verify_proof_asymmetric_rsa_ecdsa_ed25519():
             session_id="sess-py",
             expires_at=int(time.time()) + 300,
             target_portal="http://app",
+            version=PROOF_VERSION_V2,
             client=connect_pb2.ClientIdentity(user_id="alice", realm="acme", claims={"email": "alice@example.com"}),
         )
-        signable = get_signable_bytes(proof, "gw-1")
+        signable = get_signable_bytes_v2(proof, "gw-1")
         if kind == "rsa":
             sig = leaf_key.sign(signable, padding.PKCS1v15(), hashes.SHA256())
         elif kind == "ecdsa":
@@ -420,12 +457,40 @@ def test_verify_proof_asymmetric_rsa_ecdsa_ed25519():
 
         assert verify_proof_asymmetric(proof, [ca_cert]) is True, f"{kind} valid proof failed"
         assert verify_proof_asymmetric(proof, []) is False, f"{kind} empty CA must fail"
+        assert verify_target_portal(proof, "http://app") is True
+        assert verify_target_portal(proof, "http://other") is False
+
+        # Reject unsupported proof version
+        bad_ver = connect_pb2.StreamAuthorizationProof()
+        bad_ver.CopyFrom(proof)
+        bad_ver.version = 99
+        assert verify_proof_asymmetric(bad_ver, [ca_cert]) is False, f"{kind} unsupported version must fail"
+
+        # Reject CA cert used as leaf
+        ca_leaf = connect_pb2.StreamAuthorizationProof()
+        ca_leaf.CopyFrom(proof)
+        ca_leaf.hops[0].cert = ca_cert.public_bytes(serialization.Encoding.DER)
+        ca_leaf.hops[0].node_id = "test-ca"
+        assert verify_proof_asymmetric(ca_leaf, [ca_cert]) is False, f"{kind} CA leaf must fail"
+
+        # Reject expired proof
+        expired = connect_pb2.StreamAuthorizationProof()
+        expired.CopyFrom(proof)
+        expired.expires_at = 1
+        assert verify_proof_asymmetric(expired, [ca_cert]) is False, f"{kind} expired proof must fail"
 
         # Tamper claim
         bad = connect_pb2.StreamAuthorizationProof()
         bad.CopyFrom(proof)
         bad.client.claims["email"] = "eve@example.com"
         assert verify_proof_asymmetric(bad, [ca_cert]) is False, f"{kind} tampered claim must fail"
+
+    # Reject expired HMAC proof directly too
+    expired_hmac = connect_pb2.StreamAuthorizationProof(
+        session_id="s", expires_at=1, target_portal="http://app", version=PROOF_VERSION_V2,
+        hops=[connect_pb2.HopSignature(node_id="gw-1", key_type="hmac-sha256", signature=b"\x00" * 32)],
+    )
+    assert verify_proof_hmac(expired_hmac, b"secret") is False
 
 
 def test_get_stream_proof_and_env_fallbacks(monkeypatch):
@@ -502,4 +567,83 @@ def test_multitenant_org_and_domain_defaults(monkeypatch):
         name="api.acme.com",
     )
     assert already_qualified.tls_sni == "api.acme.com"
+
+
+def test_v2_proof_digest_vector():
+    from swiish_sdk.client import PROOF_VERSION_V2, get_signable_bytes_v2
+    from swiish_sdk.pb import connect_pb2
+
+    proof = connect_pb2.StreamAuthorizationProof(
+        session_id="sess-vector-1",
+        expires_at=1893456000,
+        target_portal="http://app.acme.swii.sh",
+        version=PROOF_VERSION_V2,
+        client=connect_pb2.ClientIdentity(
+            user_id="alice",
+            realm="acme",
+            claims={"email": "alice@example.com", "role": "admin"},
+        ),
+        hops=[
+            connect_pb2.HopSignature(
+                node_id="gw-1",
+                key_type="hmac-sha256",
+                signature=bytes([0x01, 0x02, 0x03, 0x04]),
+            )
+        ],
+    )
+    assert get_signable_bytes_v2(proof, "relay-2").hex() == "81d51e377e2e1f9f701ce5e45e883a51ebb072f40f66f2b4ef4118c3fd2d49d6"
+
+
+@pytest.mark.asyncio
+async def test_token_url_rejects_insecure_remote():
+    from swiish_sdk.token import TokenResolver
+
+    resolver = TokenResolver(
+        auth_token="swk1.dummy",
+        token_url="http://console.example.com/auth/token",
+    )
+    with pytest.raises(ValueError):
+        await resolver.resolve_token()
+
+
+@pytest.mark.asyncio
+async def test_asgi_rejects_cl_te_smuggling():
+    import asyncio
+    from swiish_sdk.asgi import make_asgi_handler
+
+    called = False
+
+    async def app(scope, receive, send):
+        nonlocal called
+        called = True
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b"POST / HTTP/1.1\r\n"
+        b"Host: example.com\r\n"
+        b"Content-Length: 5\r\n"
+        b"Transfer-Encoding: chunked\r\n\r\n"
+        b"0\r\n\r\n"
+    )
+    reader.feed_eof()
+
+    written = bytearray()
+
+    class _Writer:
+        def write(self, data):
+            written.extend(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    handler = make_asgi_handler(app)
+    await handler(reader, _Writer())
+    assert called is False
+    assert b"400" in bytes(written)
 

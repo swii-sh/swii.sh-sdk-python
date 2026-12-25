@@ -10,6 +10,9 @@ logger = logging.getLogger("swiish_sdk.asgi")
 
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_BODY_BYTES = 16 * 1024 * 1024
+_MAX_TRAILER_HEADERS = 64
+_MAX_TRAILER_BYTES = 16 * 1024
+_READ_TIMEOUT_SECS = 30.0
 
 
 def get_asgi_identity(scope: Dict[str, Any]) -> Optional[RequestIdentity]:
@@ -63,11 +66,17 @@ async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
         if total_size + chunk_size > _MAX_BODY_BYTES:
             raise ValueError("chunked request body too large")
         if chunk_size == 0:
-            # Consume trailing headers / final CRLF
+            # Consume trailing headers / final CRLF with strict bounds
+            trailer_count = 0
+            trailer_bytes = 0
             while True:
                 trailer = await reader.readuntil(b"\r\n")
                 if trailer == b"\r\n":
                     break
+                trailer_count += 1
+                trailer_bytes += len(trailer)
+                if trailer_count > _MAX_TRAILER_HEADERS or trailer_bytes > _MAX_TRAILER_BYTES:
+                    raise ValueError("chunked trailers exceeded limit")
             break
         data = await reader.readexactly(chunk_size)
         chunks.append(data)
@@ -77,11 +86,16 @@ async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
 
 
 async def _read_body(reader: asyncio.StreamReader, headers: List[Tuple[bytes, bytes]]) -> bytes:
-    header_map = {k: v for k, v in headers}
-    te = header_map.get(b"transfer-encoding", b"").lower()
-    if b"chunked" in te:
-        return await _read_chunked_body(reader)
+    te_values = [v.strip().lower() for k, v in headers if k == b"transfer-encoding"]
     cl_values = [v for k, v in headers if k == b"content-length"]
+    if te_values and cl_values:
+        raise ValueError("conflicting Transfer-Encoding and Content-Length headers")
+    if len(te_values) > 1:
+        raise ValueError("duplicate Transfer-Encoding headers")
+    if te_values:
+        if te_values[0] != b"chunked":
+            raise ValueError(f"unsupported Transfer-Encoding: {te_values[0]!r}")
+        return await _read_chunked_body(reader)
     if len(cl_values) > 1:
         raise ValueError("duplicate Content-Length headers")
     if len(cl_values) == 1:
@@ -109,8 +123,9 @@ def make_asgi_handler(app: Callable) -> Callable:
     async def handle_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         response_started = False
         try:
-            method, raw_target, http_version, headers = await _read_http_head(reader)
-            body = await _read_body(reader, headers)
+            async with asyncio.timeout(_READ_TIMEOUT_SECS):
+                method, raw_target, http_version, headers = await _read_http_head(reader)
+                body = await _read_body(reader, headers)
 
             raw_path_str, _, query_str = raw_target.partition("?")
             raw_path = raw_path_str.encode("latin-1")
@@ -205,6 +220,14 @@ def make_asgi_handler(app: Callable) -> Callable:
                 await writer.drain()
         except asyncio.IncompleteReadError:
             pass
+        except ValueError as exc:
+            logger.warning("ASGI bad request: %s", exc)
+            if not response_started:
+                try:
+                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                except Exception:
+                    pass
         except Exception as exc:
             logger.error("ASGI stream error: %s", exc)
             if not response_started:

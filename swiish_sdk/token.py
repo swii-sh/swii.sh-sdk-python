@@ -166,6 +166,24 @@ class TokenResolver:
         raise RuntimeError("no OIDC workload token configured")
 
     def _post_json(self, url: str, payload: dict) -> dict:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        hostname = (parsed.hostname or "").lower()
+        if not parsed.netloc or parsed.username or parsed.password:
+            raise ValueError(f"invalid token exchange URL: {url!r}")
+        if scheme == "https":
+            pass
+        elif scheme == "http" and hostname in ("localhost", "127.0.0.1", "::1"):
+            pass
+        else:
+            raise ValueError(f"insecure or unsupported token exchange URL scheme: {url!r}")
+
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                raise urllib.error.HTTPError(req.full_url, code, f"redirects disabled ({msg})", headers, fp)
+
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -176,18 +194,24 @@ class TokenResolver:
             },
             method="POST",
         )
-        ctx = None
-        if url.lower().startswith("https://"):
+        handlers = [_NoRedirectHandler()]
+        if scheme == "https":
             if self.insecure_skip_verify:
                 ctx = ssl._create_unverified_context()
             elif self.ca_file:
                 ctx = ssl.create_default_context(cafile=self.ca_file)
             else:
                 ctx = ssl.create_default_context()
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        max_bytes = 64 * 1024
         try:
-            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
-                body = resp.read().decode("utf-8")
+            with opener.open(req, timeout=15) as resp:
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise RuntimeError(f"token exchange response at {url} exceeded {max_bytes} bytes")
+                body = raw.decode("utf-8")
                 return json.loads(body)
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace").strip()
+            err_body = e.read(4096).decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"swiish token exchange at {url} returned HTTP {e.code}: {err_body}") from e
